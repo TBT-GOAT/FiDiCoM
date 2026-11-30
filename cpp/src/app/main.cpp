@@ -5281,6 +5281,601 @@ int main(int argc, char *argv[]) {
             break;
         }
 
+        case 23: {
+            // SGFLP 論文用 割当確認ファイル出力
+            
+            if (argc < 3) {
+                std::cerr << "Usage: " << argv[0] << " 23 case22_run_folder [new_output_folder] [--threads N]" << std::endl;
+                return 1;
+            }
+            try {
+                int thread_num = 1;
+                bool threads_specified = false;
+                std::filesystem::path requested_output;
+                for (int argument = 3; argument < argc; ++argument) {
+                    const std::string option = argv[argument];
+                    if (option == "--threads") {
+                        if (threads_specified || ++argument == argc) throw std::runtime_error("Specify --threads N once");
+                        const std::string value = argv[argument];
+                        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+                            throw std::runtime_error("Thread count must be a positive integer");
+                        }
+                        thread_num = std::stoi(value);
+                        if (thread_num < 1 || thread_num > omp_get_max_threads()) {
+                            throw std::runtime_error("Thread count must be between 1 and " + std::to_string(omp_get_max_threads()));
+                        }
+                        threads_specified = true;
+                    } else if (option.rfind("--", 0) == 0 || !requested_output.empty()) {
+                        throw std::runtime_error("Usage: 23 case22_run_folder [new_output_folder] [--threads N]");
+                    } else {
+                        requested_output = option;
+                    }
+                }
+                const auto progress_start = std::chrono::steady_clock::now();
+                const auto progress = [&](const std::string& message) {
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - progress_start).count();
+                    #pragma omp critical(case23_progress)
+                    {
+                        std::cout << "[Case 23 +" << elapsed << "s] " << message << std::endl;
+                    }
+                };
+                const auto source = std::filesystem::canonical(argv[2]);
+                progress("Loading checkpoint: " + source.string());
+                const auto read_text = [](const std::filesystem::path& path) {
+                    std::ifstream input(path, std::ios::binary);
+                    input.exceptions(std::ios::failbit | std::ios::badbit);
+                    std::ostringstream text;
+                    text << input.rdbuf();
+                    return text.str();
+                };
+                const auto checkpoint = json::parse(read_text(source / "checkpoint.json"));
+                if (checkpoint.at("version") != 1) throw std::runtime_error("Unsupported checkpoint version");
+                const auto& configuration = checkpoint.at("configuration");
+                const auto& parameters = configuration.at("parameters");
+                const auto& trials = checkpoint.at("trials");
+                const auto mode = configuration.at("anchor_cost_mode").get<std::string>();
+                if (mode != "best" && mode != "average") throw std::runtime_error("Invalid anchor cost mode");
+                if (configuration.at("mode").get<size_t>() != SGFLP_SA::MODE_MINSUM) {
+                    throw std::runtime_error("Case 23 requires min-sum results");
+                }
+                if (!parameters.is_array() || !trials.is_array() || trials.empty() || trials.size() > parameters.size()) {
+                    throw std::runtime_error("Checkpoint contains no valid committed trials");
+                }
+                std::vector<size_t> stages;
+                for (const auto& parameter : parameters) {
+                    if (!parameter.is_array() || parameter.size() != 7) throw std::runtime_error("Invalid parameter record");
+                    const auto signs = parameter.at(1).get<size_t>();
+                    if (stages.empty() || stages.back() != signs) {
+                        if (!stages.empty() && signs <= stages.back()) throw std::runtime_error("Invalid sign-stage order");
+                        stages.push_back(signs);
+                    }
+                }
+                const auto completed_stages = checkpoint.at("completed_stages").get<size_t>();
+                if (completed_stages == 0 || completed_stages > stages.size()) throw std::runtime_error("Invalid completed stages");
+                const auto committed_count = std::count_if(parameters.begin(), parameters.end(), [&](const auto& parameter) {
+                    return parameter.at(1).template get<size_t>() <= stages.at(completed_stages - 1);
+                });
+                if (trials.size() != static_cast<size_t>(committed_count)) throw std::runtime_error("Incomplete committed stage");
+                progress("Checkpoint ready: " + std::to_string(trials.size()) + " committed solutions (" + mode + ")");
+
+                const auto stamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                const std::filesystem::path output = !requested_output.empty() ? requested_output :
+                    source.parent_path().parent_path() / "case23" /
+                        (source.filename().string() + "_" + std::to_string(stamp));
+                if (!output.parent_path().empty()) std::filesystem::create_directories(output.parent_path());
+                if (!std::filesystem::create_directory(output)) throw std::runtime_error("Output folder already exists");
+                std::cout << "Case 23 output folder: " << std::filesystem::absolute(output).string() << std::endl;
+                progress("Restoring saved inputs");
+                const auto input_folder = output / "input";
+                std::filesystem::create_directory(input_folder);
+                for (const auto* name : {"domain.cin", "walls.cin", "barriers.cin", "anchors.cin", "inner_point.cin"}) {
+                    std::ofstream file(input_folder / name, std::ios::binary);
+                    file.exceptions(std::ios::failbit | std::ios::badbit);
+                    file << configuration.at("inputs").at(name).get<std::string>();
+                    file.close();
+                }
+                const auto domain = Net_2::read_domain((input_folder / "domain.cin").string());
+                auto obstacles = Obstacle_2::read_obstacles((input_folder / "walls.cin").string());
+                const auto barriers = Obstacle_2::read_obstacles((input_folder / "barriers.cin").string());
+                const auto boundary = Obstacle_2::convert_polygon(domain, false, false, true, Obstacle_2::DOMAIN_NAME);
+                obstacles.insert(obstacles.end(), barriers.begin(), barriers.end());
+                obstacles.insert(obstacles.end(), boundary.begin(), boundary.end());
+                std::vector<Point_2> anchor_points;
+                std::istringstream anchor_input(configuration.at("inputs").at("anchors.cin").get<std::string>());
+                std::string line;
+                while (std::getline(anchor_input, line)) {
+                    if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+                    std::istringstream row(line);
+                    double anchor_x, anchor_y;
+                    if (!(row >> anchor_x >> anchor_y) || !std::isfinite(anchor_x) || !std::isfinite(anchor_y)) {
+                        throw std::runtime_error("Invalid saved anchor coordinates");
+                    }
+                    anchor_points.emplace_back(anchor_x, anchor_y);
+                }
+                double inner_x, inner_y;
+                std::istringstream inner_input(configuration.at("inputs").at("inner_point.cin").get<std::string>());
+                if (anchor_points.empty() || !(inner_input >> inner_x >> inner_y) ||
+                    !std::isfinite(inner_x) || !std::isfinite(inner_y)) throw std::runtime_error("Invalid saved input points");
+                const auto seed = configuration.at("seed").get<unsigned int>();
+                Random_Engine::set_seed(seed);
+                const auto network = [&]() {
+                    progress("Generating network (rDn_size=" + configuration.at("rDn_size").dump() +
+                        ", seed=" + std::to_string(seed) + ")");
+                    rDn_2 rdn(configuration.at("rDn_size").get<size_t>(), domain);
+                    rdn.initialize(Random_Engine::get_engine());
+                    progress("Disconnecting obstacle-crossing edges");
+                    rdn.disconnect_edges(obstacles);
+                    return std::make_shared<rDn_2>(rdn);
+                }();
+                const auto vertex_count = boost::num_vertices(*network);
+                progress("Network ready: " + std::to_string(vertex_count) + " vertices, " +
+                    std::to_string(boost::num_edges(*network)) + " edges");
+                const auto matches = [](double actual, double expected) {
+                    return std::isfinite(actual) && std::isfinite(expected) &&
+                        std::abs(actual - expected) <= 1.0e-12 * std::max(1.0, std::abs(expected));
+                };
+                const auto same_condition = [&](size_t first, size_t second) {
+                    for (size_t field = 0; field < 5; ++field) {
+                        if (parameters.at(first).at(field) != parameters.at(second).at(field)) return false;
+                    }
+                    return true;
+                };
+                std::vector<std::vector<size_t>> groups;
+                for (size_t index = 0; index < trials.size(); ++index) {
+                    if (groups.empty() || !same_condition(groups.back().back(), index)) groups.emplace_back();
+                    groups.back().push_back(index);
+                }
+                const int worker_count = std::min(thread_num, static_cast<int>(groups.size()));
+                std::vector<std::vector<size_t>> worker_indices(static_cast<size_t>(worker_count));
+                for (const auto& group : groups) {
+                    auto worker = std::min_element(worker_indices.begin(), worker_indices.end(),
+                        [](const auto& first, const auto& second) { return first.size() < second.size(); });
+                    worker->insert(worker->end(), group.begin(), group.end());
+                }
+                std::vector<std::shared_ptr<rDn_2>> worker_networks{network};
+                for (int worker = 1; worker < worker_count; ++worker) {
+                    progress("Cloning network for worker " + std::to_string(worker));
+                    worker_networks.push_back(std::make_shared<rDn_2>(*network));
+                }
+                progress("Parallel export: requested_threads=" + std::to_string(thread_num) +
+                    ", workers=" + std::to_string(worker_count) + ", condition_groups=" + std::to_string(groups.size()));
+                std::atomic<bool> export_failed{false};
+                std::atomic<size_t> exported_count{0};
+                std::vector<std::string> worker_errors(static_cast<size_t>(worker_count));
+                using Route_Tree = std::vector<std::pair<Net_2::vertex_descriptor, double>>;
+                const auto export_worker = [&](int worker_id) {
+                    const auto& network = worker_networks.at(static_cast<size_t>(worker_id));
+                    std::string line;
+                    Route_Tree best_anchor_tree;
+                    std::unordered_map<Net_2::vertex_descriptor, Route_Tree> anchor_route_trees;
+                    std::unique_ptr<Net_SGFLP> planning_ptr;
+                    size_t previous_index = trials.size();
+                    try {
+                        for (const auto index : worker_indices.at(static_cast<size_t>(worker_id))) {
+                            if (export_failed.load()) break;
+                            const auto& saved = trials.at(index);
+                            const auto& parameter = parameters.at(index);
+                            if (saved.at("parameter_index").get<size_t>() != index) throw std::runtime_error("Invalid trial order");
+                            const size_t solution_id = static_cast<size_t>(seed) * 1000000 + index + 1;
+                            const auto id = std::to_string(solution_id);
+                            const auto solution_progress = "Solution " + std::to_string(index + 1) + "/" +
+                                std::to_string(trials.size()) + " (id=" + id + ", worker=" + std::to_string(worker_id) + "): ";
+                            progress(solution_progress + "Validating saved artifacts");
+                            for (const auto* prefix : {"solution_", "distribution_"}) {
+                                const auto filename = std::string(prefix) + id + ".csv";
+                                if (std::filesystem::file_size(source / filename) != saved.at("files").at(filename).get<uintmax_t>()) {
+                                    throw std::runtime_error("Saved artifact size differs: " + filename);
+                                }
+                            }
+                            for (const auto& coordinates : saved.at("coordinates")) {
+                                const auto vertex = coordinates.at(0).get<Net_2::vertex_descriptor>();
+                                if (vertex >= vertex_count || coordinates.at(1).get<double>() != (*network)[vertex]->x() ||
+                                    coordinates.at(2).get<double>() != (*network)[vertex]->y()) {
+                                    throw std::runtime_error("Regenerated entity coordinates differ from checkpoint");
+                                }
+                            }
+                            using Layout = std::pair<std::vector<Net_2::vertex_descriptor>, std::vector<Net_2::vertex_descriptor>>;
+                            const auto layout = saved.at("solution").get<Layout>();
+                            if (layout.first.size() != parameter.at(0).get<size_t>() || layout.second.size() != parameter.at(1).get<size_t>()) {
+                                throw std::runtime_error("Saved entity counts differ from parameters");
+                            }
+                            const bool reuse_planning = planning_ptr && same_condition(index, previous_index);
+                            if (!reuse_planning) {
+                                if (planning_ptr) {
+                                    planning_ptr->clear();
+                                    if (boost::num_vertices(*network) != vertex_count) {
+                                        throw std::runtime_error("Dummy vertices remained after clearing the previous layout");
+                                    }
+                                }
+                                else planning_ptr = std::make_unique<Net_SGFLP>(network);
+                            }
+                            auto& planning = *planning_ptr;
+                            try {
+                                progress(solution_progress + "Restoring layout and demand points");
+                                if (!reuse_planning) {
+                                    planning.set_demands(Point_2(inner_x, inner_y));
+                                    planning.set_facility_visible_length(parameter.at(2).get<double>());
+                                    planning.set_sign_visible_length(parameter.at(3).get<double>());
+                                    planning.set_anchor_visible_length(parameter.at(4).get<double>());
+                                    planning.initialize_anchors(anchor_points);
+                                }
+                                const auto demands = planning.get_demands();
+                                const std::unordered_set<Net_2::vertex_descriptor> demand_set(demands.begin(), demands.end());
+                                const auto anchors = planning.get_anchors();
+                                if (anchors != saved.at("anchors").get<std::vector<Net_2::vertex_descriptor>>()) {
+                                    throw std::runtime_error("Restored anchors differ from checkpoint");
+                                }
+                                std::unordered_set<Net_2::vertex_descriptor> occupied(anchors.begin(), anchors.end());
+                                const auto points_for = [&](const auto& vertices) {
+                                    std::vector<Point_2> points;
+                                    for (const auto vertex : vertices) {
+                                        if (!demand_set.count(vertex) || !occupied.insert(vertex).second) {
+                                            throw std::runtime_error("Invalid or overlapping saved entity");
+                                        }
+                                        points.emplace_back((*network)[vertex]->x(), (*network)[vertex]->y());
+                                    }
+                                    return points;
+                                };
+                                if (reuse_planning) {
+                                    points_for(layout.first);
+                                    points_for(layout.second);
+                                    progress(solution_progress + "Reusing cached trees and updating layout assignments");
+                                    if (planning.get_facilities() != layout.first || planning.get_signs() != layout.second) {
+                                        planning.update_facility_and_sign_setting(layout.first, layout.second);
+                                    }
+                                } else {
+                                    planning.initialize_facilities(points_for(layout.first));
+                                    planning.initialize_signs(points_for(layout.second));
+                                }
+                                if (planning.get_facilities() != layout.first || planning.get_signs() != layout.second) {
+                                    throw std::runtime_error("Restored layout differs from checkpoint");
+                                }
+                                if (!reuse_planning) {
+                                    progress(solution_progress + "Building shortest path trees");
+                                    planning.initialize_trees();
+                                    progress(solution_progress + "Restoring recognition and navigation assignments");
+                                    planning.initialize_assignments();
+                                }
+                                const std::vector<Net_2::vertex_descriptor> dummy_vertices{
+                                    planning.get_dummy_vertex_anchors(), planning.get_dummy_vertex_facilities(),
+                                    planning.get_dummy_vertex_signs()};
+                                auto ordered_dummy_vertices = dummy_vertices;
+                                std::sort(ordered_dummy_vertices.begin(), ordered_dummy_vertices.end());
+                                if (boost::num_vertices(*network) != vertex_count + 3 ||
+                                    ordered_dummy_vertices != std::vector<Net_2::vertex_descriptor>{vertex_count, vertex_count + 1, vertex_count + 2}) {
+                                    throw std::runtime_error("Restored layout has invalid dummy vertices");
+                                }
+                                const auto check_dummy_connections = [&](Net_2::vertex_descriptor dummy, auto expected) {
+                                    const auto adjacent = boost::adjacent_vertices(dummy, *network);
+                                    std::vector<Net_2::vertex_descriptor> actual(adjacent.first, adjacent.second);
+                                    std::sort(actual.begin(), actual.end());
+                                    std::sort(expected.begin(), expected.end());
+                                    if (actual != expected) throw std::runtime_error("Dummy connections differ from the restored layout");
+                                };
+                                check_dummy_connections(planning.get_dummy_vertex_anchors(), anchors);
+                                check_dummy_connections(planning.get_dummy_vertex_facilities(), layout.first);
+                                check_dummy_connections(planning.get_dummy_vertex_signs(), layout.second);
+                                const auto navigation = planning.get_navigation_assignment();
+                                if (mode == "best" && best_anchor_tree.empty()) best_anchor_tree = planning.get_anchor_shortest_path_tree();
+                                if (mode == "average") {
+                                    const std::vector<Net_2::vertex_descriptor> prohibited_vertices{
+                                        planning.get_dummy_vertex_facilities(), planning.get_dummy_vertex_signs(),
+                                        planning.get_dummy_vertex_anchors()};
+                                    for (const auto anchor : anchors) {
+                                        if (!anchor_route_trees.count(anchor)) {
+                                            progress(solution_progress + "Preparing average route tree for anchor " + std::to_string(anchor));
+                                            anchor_route_trees.emplace(anchor, network->calculate_shortest_path_tree(
+                                                anchor, Net_2::MODE_ROUTE, true, true, prohibited_vertices));
+                                        }
+                                    }
+                                }
+                                struct Anchor_Encounter {
+                                    Net_2::vertex_descriptor target_anchor;
+                                    bool reachable;
+                                    int entity_type;
+                                    Net_2::vertex_descriptor recognition_vertex;
+                                    Net_2::vertex_descriptor entity;
+                                    double recognition_distance;
+                                    size_t pattern;
+                                    double cost;
+                                };
+                                struct First_Recognition {
+                                    unsigned char state = 0;
+                                    bool reachable = false;
+                                    int entity_type = -1;
+                                    Net_2::vertex_descriptor recognition_vertex = 0;
+                                    Net_2::vertex_descriptor entity = 0;
+                                    Net_2::vertex_descriptor target_anchor = 0;
+                                };
+                                std::vector<First_Recognition> direct_recognition(vertex_count);
+                                std::deque<std::pair<Net_2::vertex_descriptor, double>> single_vertex{{0, 0.0}};
+                                for (const auto demand : demands) {
+                                    single_vertex.front().first = demand;
+                                    auto& recognition = direct_recognition.at(demand);
+                                    std::tie(recognition.entity_type, recognition.recognition_vertex, recognition.entity) =
+                                        planning.find_first_entity(single_vertex);
+                                }
+                                std::unordered_map<Net_2::vertex_descriptor, std::vector<First_Recognition>> recognition_trees;
+                                std::unordered_map<Net_2::vertex_descriptor, double> remaining_costs;
+                                std::vector<Net_2::vertex_descriptor> pending_vertices;
+                                const auto calculate_anchor_encounters = [&](Net_2::vertex_descriptor demand) {
+                                    std::vector<Anchor_Encounter> encounters;
+                                    const auto append_tree = [&](Net_2::vertex_descriptor root, const Route_Tree& tree) {
+                                        auto& cache = recognition_trees[root];
+                                        if (cache.empty()) {
+                                            cache.resize(tree.size());
+                                            cache.at(root).state = 2;
+                                            cache.at(root).reachable = true;
+                                            cache.at(root).target_anchor = root;
+                                            if (mode != "best") {
+                                                cache.at(root).entity_type = direct_recognition.at(root).entity_type;
+                                                cache.at(root).recognition_vertex = direct_recognition.at(root).recognition_vertex;
+                                                cache.at(root).entity = direct_recognition.at(root).entity;
+                                            }
+                                        }
+                                        pending_vertices.clear();
+                                        auto current = demand;
+                                        while (cache.at(current).state == 0) {
+                                            cache.at(current).state = 1;
+                                            const auto& entry = tree.at(current);
+                                            if (entry.first == current || entry.first == Net_2::null_vertex() ||
+                                                !std::isfinite(entry.second) || entry.second == std::numeric_limits<double>::max()) {
+                                                cache.at(current).state = 2;
+                                                break;
+                                            }
+                                            pending_vertices.push_back(current);
+                                            current = entry.first;
+                                        }
+                                        if (cache.at(current).state == 1) throw std::runtime_error("Cycle in anchor route tree");
+                                        for (auto pending = pending_vertices.rbegin(); pending != pending_vertices.rend(); ++pending) {
+                                            const auto vertex = *pending;
+                                            const auto parent = tree.at(vertex).first;
+                                            auto& recognition = cache.at(vertex);
+                                            recognition = cache.at(parent);
+                                            recognition.state = 2;
+                                            if (mode == "best" && parent == root) recognition.target_anchor = vertex;
+                                            const auto& direct = direct_recognition.at(vertex);
+                                            if (recognition.reachable && direct.entity_type != -1) {
+                                                recognition.entity_type = direct.entity_type;
+                                                recognition.recognition_vertex = vertex;
+                                                recognition.entity = direct.entity;
+                                            }
+                                        }
+                                        const auto& first = cache.at(demand);
+                                        const auto target = mode == "best" ? first.target_anchor : root;
+                                        if (!first.reachable) {
+                                            if (mode == "best") throw std::runtime_error("Demand cannot reach any anchor");
+                                            encounters.push_back({target, false, -1, 0, 0, 0.0, Net_SGFLP::COST_PATTERN_Duncovered, 0.0});
+                                            return;
+                                        }
+                                        double distance = 0.0;
+                                        double cost = tree.at(demand).second - tree.at(target).second;
+                                        size_t pattern = Net_SGFLP::COST_PATTERN_Duncovered;
+                                        if (first.entity_type != -1) {
+                                            distance = tree.at(demand).second - tree.at(first.recognition_vertex).second;
+                                            auto remaining = remaining_costs.find(first.recognition_vertex);
+                                            if (remaining == remaining_costs.end()) {
+                                                const auto value = planning.calculate_cost(first.recognition_vertex, mode == "best");
+                                                remaining = remaining_costs.emplace(first.recognition_vertex, value.second).first;
+                                            }
+                                            cost = distance + remaining->second;
+                                            switch (first.entity_type) {
+                                                case 0:
+                                                    pattern = Net_SGFLP::COST_PATTERN_DoutA;
+                                                    break;
+                                                case 1:
+                                                    pattern = Net_SGFLP::COST_PATTERN_DoutF;
+                                                    break;
+                                                case 2:
+                                                    pattern = Net_SGFLP::COST_PATTERN_DoutS;
+                                                    break;
+                                                default:
+                                                    throw std::runtime_error("Invalid first entity type in anchor encounter");
+                                            }
+                                        }
+                                        encounters.push_back({target, true, first.entity_type, first.recognition_vertex, first.entity, distance, pattern, cost});
+                                    };
+                                    if (mode == "best") {
+                                        append_tree(planning.get_dummy_vertex_anchors(), best_anchor_tree);
+                                    } else {
+                                        for (const auto anchor : anchors) {
+                                            append_tree(anchor, anchor_route_trees.at(anchor));
+                                        }
+                                    }
+                                    return encounters;
+                                };
+                                const auto position = [&](Net_2::vertex_descriptor vertex) -> json {
+                                    const auto node = (*network)[vertex];
+                                    return {{"node_id", vertex}, {"x", node->x()}, {"y", node->y()}, {"z", 0.0}};
+                                };
+                                const auto entity_ref = [](const std::string& type, Net_2::vertex_descriptor vertex) -> json {
+                                    return {{"type", type}, {"node_id", vertex}};
+                                };
+                                const auto type_for = [&](Net_2::vertex_descriptor vertex) -> std::string {
+                                    if (std::find(anchors.begin(), anchors.end(), vertex) != anchors.end()) return "anchor";
+                                    if (std::find(layout.first.begin(), layout.first.end(), vertex) != layout.first.end()) return "facility";
+                                    if (std::find(layout.second.begin(), layout.second.end(), vertex) != layout.second.end()) return "sign";
+                                    return "";
+                                };
+                                const auto sign_destination = [&](Net_2::vertex_descriptor sign) -> json {
+                                    const auto destination = navigation.at(sign);
+                                    const auto type = type_for(destination);
+                                    if (type.empty()) return nullptr;
+                                    return entity_ref(type, destination);
+                                };
+                                json entities = json::array();
+                                const auto add_entities = [&](const std::string& type, const auto& vertices) {
+                                    for (size_t entity_index = 0; entity_index < vertices.size(); ++entity_index) {
+                                        auto entity = position(vertices.at(entity_index));
+                                        entity["type"] = type;
+                                        entity["index"] = entity_index;
+                                        if (type == "sign") entity["next_entity"] = sign_destination(vertices.at(entity_index));
+                                        entities.push_back(std::move(entity));
+                                    }
+                                };
+                                add_entities("anchor", anchors);
+                                add_entities("facility", layout.first);
+                                add_entities("sign", layout.second);
+                                json metadata = {{"schema_version", 1}, {"source_run", source.string()},
+                                    {"solution_id", solution_id}, {"parameter_index", index}, {"seed", seed},
+                                    {"rDn_size", configuration.at("rDn_size")}, {"anchor_cost_mode", mode},
+                                    {"sampling_policy", configuration.at("sampling_policy")},
+                                    {"trial", parameter.at(5)}, {"facility_visible_length", parameter.at(2)},
+                                    {"sign_visible_length", parameter.at(3)}, {"anchor_visible_length", parameter.at(4)},
+                                    {"recognition_priority", {"anchor", "facility", "sign"}},
+                                    {"navigation_restoration", "recomputed"}};
+                                const auto temporary = output / ("assignment_" + id + ".json.tmp");
+                                std::ofstream report(temporary);
+                                report.exceptions(std::ios::failbit | std::ios::badbit);
+                                report << "{\"metadata\":" << metadata.dump() << ",\"entities\":" << entities.dump() << ",\"demands\":[\n";
+                                std::ifstream distribution(source / ("distribution_" + id + ".csv"));
+                                distribution.exceptions(std::ios::badbit);
+                                if (!distribution || !std::getline(distribution, line)) throw std::runtime_error("Missing saved demand distribution");
+                                if (!line.empty() && line.back() == '\r') line.pop_back();
+                                if (line != "solution_id,seed,trial,node_id,x,y,z,accessibility,pattern") {
+                                    throw std::runtime_error("Unsupported distribution header");
+                                }
+                                std::unordered_set<Net_2::vertex_descriptor> seen;
+                                double total_cost = 0.0;
+                                progress(solution_progress + "Computing recognition cases and writing " + std::to_string(demands.size()) + " demands");
+                                auto last_demand_progress = std::chrono::steady_clock::now();
+                                while (std::getline(distribution, line)) {
+                                    if (std::count(line.begin(), line.end(), ',') != 8) throw std::runtime_error("Invalid distribution record");
+                                    std::replace(line.begin(), line.end(), ',', ' ');
+                                    std::istringstream row(line);
+                                    size_t row_id, row_seed, row_trial, pattern;
+                                    Net_2::vertex_descriptor demand;
+                                    double demand_x, demand_y, demand_z, expected_cost;
+                                    std::string extra;
+                                    if (!(row >> row_id >> row_seed >> row_trial >> demand >> demand_x >> demand_y >> demand_z >> expected_cost >> pattern) ||
+                                        row >> extra || row_id != solution_id || row_seed != seed || row_trial != parameter.at(5).get<size_t>() ||
+                                        !demand_set.count(demand) || !seen.insert(demand).second || demand_z != 0.0 ||
+                                        demand_x != (*network)[demand]->x() || demand_y != (*network)[demand]->y()) {
+                                        throw std::runtime_error("Saved demand IDs or coordinates differ from regenerated network");
+                                    }
+                                    const auto assigned_anchor = planning.get_assigned_anchor_to_demand(demand);
+                                    const auto assigned_facility = planning.get_assigned_facility_to_demand(demand);
+                                    const auto assigned_sign = planning.get_assigned_sign_to_demand(demand);
+                                    auto record = position(demand);
+                                    record["direct_assignments"] = {
+                                        {"anchor", assigned_anchor.first ? entity_ref("anchor", assigned_anchor.second) : json(nullptr)},
+                                        {"facility", assigned_facility.first ? entity_ref("facility", assigned_facility.second) : json(nullptr)},
+                                        {"sign", assigned_sign.first ? entity_ref("sign", assigned_sign.second) : json(nullptr)}};
+                                    json selected = nullptr;
+                                    std::string fallback_reason = "no_direct_assignment";
+                                    if (assigned_anchor.first) selected = entity_ref("anchor", assigned_anchor.second);
+                                    else if (assigned_facility.first) selected = entity_ref("facility", assigned_facility.second);
+                                    else if (assigned_sign.first) {
+                                        if (!sign_destination(assigned_sign.second).is_null()) selected = entity_ref("sign", assigned_sign.second);
+                                        else fallback_reason = "sign_without_destination";
+                                    }
+                                    record["assigned_entity"] = selected;
+                                    record["status"] = selected.is_null() ? fallback_reason : "direct_assignment";
+                                    std::pair<size_t, double> cost;
+                                    record["anchor_cases"] = json::array();
+                                    if (selected.is_null()) {
+                                        const auto encounters = calculate_anchor_encounters(demand);
+                                        const auto reachable = std::count_if(encounters.begin(), encounters.end(), [](const auto& encounter) { return encounter.reachable; });
+                                        if (reachable == 0) throw std::runtime_error("No reachable anchor in restored encounters");
+                                        double case_total = 0.0;
+                                        for (size_t case_index = 0; case_index < encounters.size(); ++case_index) {
+                                            const auto& encounter = encounters.at(case_index);
+                                            json anchor_case = {{"anchor_index", mode == "best" ?
+                                                static_cast<size_t>(std::find(anchors.begin(), anchors.end(), encounter.target_anchor) - anchors.begin()) : case_index},
+                                                {"target_anchor", entity_ref("anchor", encounter.target_anchor)},
+                                                {"reachable", encounter.reachable}, {"weight", encounter.reachable ? 1.0 / reachable : 0.0},
+                                                {"status", encounter.reachable ? (encounter.entity_type == -1 ? "no_recognition" : "recognized") : "unreachable"},
+                                                {"first_entity", nullptr}, {"recognition_point", nullptr}, {"recognition_distance", nullptr},
+                                                {"cost", nullptr}, {"pattern", nullptr}};
+                                            if (encounter.reachable) {
+                                                anchor_case["cost"] = encounter.cost;
+                                                anchor_case["pattern"] = encounter.pattern;
+                                                case_total += encounter.cost;
+                                                if (encounter.entity_type != -1) {
+                                                    const std::string type = encounter.entity_type == 0 ? "anchor" : encounter.entity_type == 1 ? "facility" : "sign";
+                                                    anchor_case["first_entity"] = entity_ref(type, encounter.entity);
+                                                    anchor_case["recognition_point"] = position(encounter.recognition_vertex);
+                                                    anchor_case["recognition_distance"] = encounter.recognition_distance;
+                                                }
+                                            }
+                                            record["anchor_cases"].push_back(std::move(anchor_case));
+                                        }
+                                        cost = {mode == "best" ? encounters.front().pattern : Net_SGFLP::COST_PATTERN_Daverage,
+                                            case_total / reachable};
+                                    } else {
+                                        cost = planning.calculate_cost(demand, mode == "best");
+                                    }
+                                    if (cost.first != pattern || !matches(cost.second, expected_cost)) {
+                                        throw std::runtime_error("Restored demand cost differs for node " + std::to_string(demand));
+                                    }
+                                    record["cost"] = cost.second;
+                                    record["pattern"] = cost.first;
+                                    if (seen.size() > 1) report << ",\n";
+                                    report << record.dump();
+                                    total_cost += cost.second;
+                                    const auto now = std::chrono::steady_clock::now();
+                                    if (now - last_demand_progress >= std::chrono::seconds(5) || seen.size() == demands.size()) {
+                                        progress(solution_progress + "Demands processed: " + std::to_string(seen.size()) + "/" +
+                                            std::to_string(demands.size()));
+                                        last_demand_progress = now;
+                                    }
+                                }
+                                if (!distribution.eof() || seen.size() != demands.size() || !matches(total_cost, saved.at("cost").get<double>())) {
+                                    throw std::runtime_error("Demand coverage or full cost differs from checkpoint");
+                                }
+                                report << "\n],\"verification\":" << json({{"demand_count", demands.size()}, {"full_cost", total_cost},
+                                    {"saved_full_cost", saved.at("cost")}, {"coordinates_and_costs_match", true}}).dump() << "}\n";
+                                report.close();
+                                std::filesystem::rename(temporary, output / ("assignment_" + id + ".json"));
+                                previous_index = index;
+                                const auto completed = exported_count.fetch_add(1) + 1;
+                                progress(solution_progress + "Exported solution (" + std::to_string(demands.size()) + " demands)");
+                                progress("Completed " + std::to_string(completed) + "/" + std::to_string(trials.size()) + " solutions");
+                            } catch (...) {
+                                planning.clear();
+                                throw;
+                            }
+                        }
+                    } catch (...) {
+                        if (planning_ptr) planning_ptr->clear();
+                        throw;
+                    }
+                    if (planning_ptr) planning_ptr->clear();
+                    if (boost::num_vertices(*network) != vertex_count) throw std::runtime_error("Dummy vertices remained after export");
+                };
+                #pragma omp parallel for schedule(static) num_threads(worker_count)
+                for (int worker = 0; worker < worker_count; ++worker) {
+                    try {
+                        export_worker(worker);
+                    } catch (const std::exception& error) {
+                        worker_errors.at(static_cast<size_t>(worker)) = error.what();
+                        export_failed.store(true);
+                    } catch (...) {
+                        worker_errors.at(static_cast<size_t>(worker)) = "Unknown export error";
+                        export_failed.store(true);
+                    }
+                }
+                for (size_t worker = 0; worker < worker_errors.size(); ++worker) {
+                    if (!worker_errors.at(worker).empty()) {
+                        throw std::runtime_error("Worker " + std::to_string(worker) + ": " + worker_errors.at(worker));
+                    }
+                }
+                if (exported_count.load() != trials.size()) throw std::runtime_error("Not all solutions were exported");
+                std::ofstream completion(output / "completed.txt.tmp");
+                completion.exceptions(std::ios::failbit | std::ios::badbit);
+                completion << trials.size() << '\n';
+                completion.close();
+                std::filesystem::rename(output / "completed.txt.tmp", output / "completed.txt");
+                progress("Complete: " + std::to_string(trials.size()) + " solutions exported.");
+            } catch (const std::exception& error) {
+                std::cerr << "Case 23 failed: " << error.what() << std::endl;
+                return 1;
+            }
+            break;
+        }
+
         default:
             break;
     }

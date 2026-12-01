@@ -5398,6 +5398,7 @@ int main(int argc, char *argv[]) {
                 std::istringstream inner_input(configuration.at("inputs").at("inner_point.cin").get<std::string>());
                 if (anchor_points.empty() || !(inner_input >> inner_x >> inner_y) ||
                     !std::isfinite(inner_x) || !std::isfinite(inner_y)) throw std::runtime_error("Invalid saved input points");
+                std::filesystem::remove_all(input_folder);
                 const auto seed = configuration.at("seed").get<unsigned int>();
                 Random_Engine::set_seed(seed);
                 const auto network = [&]() {
@@ -5412,6 +5413,23 @@ int main(int argc, char *argv[]) {
                 const auto vertex_count = boost::num_vertices(*network);
                 progress("Network ready: " + std::to_string(vertex_count) + " vertices, " +
                     std::to_string(boost::num_edges(*network)) + " edges");
+                {
+                    const json manifest = {{"schema_version", 3}, {"source_run", source.string()},
+                        {"entity_reference", "case22 entity node_id; null means none"},
+                        {"initial", {{"order", "distribution_<solution_id>.csv rows, excluding header"},
+                            {"priority", {"anchor", "facility", "sign"}}, {"sign_without_destination", nullptr}}},
+                        {"first", {{"order", "only initial=null entries, in demand order"},
+                            {"best", "one entity reference per unassigned demand"},
+                            {"average", "entity references in checkpoint.trials[parameter_index].anchors order"}}},
+                        {"navigation", {{"order", "checkpoint.trials[parameter_index].solution[1] (signs)"},
+                            {"value", "destination entity reference"}}},
+                        {"solution_id", "assignment_<solution_id>.json; parameter_index = solution_id - configuration.seed * 1000000 - 1"}};
+                    std::ofstream file(output / "manifest.json.tmp");
+                    file.exceptions(std::ios::failbit | std::ios::badbit);
+                    file << manifest.dump(2) << '\n';
+                    file.close();
+                    std::filesystem::rename(output / "manifest.json.tmp", output / "manifest.json");
+                }
                 const auto matches = [](double actual, double expected) {
                     return std::isfinite(actual) && std::isfinite(expected) &&
                         std::abs(actual - expected) <= 1.0e-12 * std::max(1.0, std::abs(expected));
@@ -5686,50 +5704,18 @@ int main(int argc, char *argv[]) {
                                     }
                                     return encounters;
                                 };
-                                const auto position = [&](Net_2::vertex_descriptor vertex) -> json {
-                                    const auto node = (*network)[vertex];
-                                    return {{"node_id", vertex}, {"x", node->x()}, {"y", node->y()}, {"z", 0.0}};
-                                };
-                                const auto entity_ref = [](const std::string& type, Net_2::vertex_descriptor vertex) -> json {
-                                    return {{"type", type}, {"node_id", vertex}};
-                                };
-                                const auto type_for = [&](Net_2::vertex_descriptor vertex) -> std::string {
-                                    if (std::find(anchors.begin(), anchors.end(), vertex) != anchors.end()) return "anchor";
-                                    if (std::find(layout.first.begin(), layout.first.end(), vertex) != layout.first.end()) return "facility";
-                                    if (std::find(layout.second.begin(), layout.second.end(), vertex) != layout.second.end()) return "sign";
-                                    return "";
-                                };
                                 const auto sign_destination = [&](Net_2::vertex_descriptor sign) -> json {
                                     const auto destination = navigation.at(sign);
-                                    const auto type = type_for(destination);
-                                    if (type.empty()) return nullptr;
-                                    return entity_ref(type, destination);
+                                    if (!occupied.count(destination)) return nullptr;
+                                    return destination;
                                 };
-                                json entities = json::array();
-                                const auto add_entities = [&](const std::string& type, const auto& vertices) {
-                                    for (size_t entity_index = 0; entity_index < vertices.size(); ++entity_index) {
-                                        auto entity = position(vertices.at(entity_index));
-                                        entity["type"] = type;
-                                        entity["index"] = entity_index;
-                                        if (type == "sign") entity["next_entity"] = sign_destination(vertices.at(entity_index));
-                                        entities.push_back(std::move(entity));
-                                    }
-                                };
-                                add_entities("anchor", anchors);
-                                add_entities("facility", layout.first);
-                                add_entities("sign", layout.second);
-                                json metadata = {{"schema_version", 1}, {"source_run", source.string()},
-                                    {"solution_id", solution_id}, {"parameter_index", index}, {"seed", seed},
-                                    {"rDn_size", configuration.at("rDn_size")}, {"anchor_cost_mode", mode},
-                                    {"sampling_policy", configuration.at("sampling_policy")},
-                                    {"trial", parameter.at(5)}, {"facility_visible_length", parameter.at(2)},
-                                    {"sign_visible_length", parameter.at(3)}, {"anchor_visible_length", parameter.at(4)},
-                                    {"recognition_priority", {"anchor", "facility", "sign"}},
-                                    {"navigation_restoration", "recomputed"}};
+                                json destinations = json::array();
+                                for (const auto sign : layout.second) destinations.push_back(sign_destination(sign));
+                                json first_entities = json::array();
                                 const auto temporary = output / ("assignment_" + id + ".json.tmp");
                                 std::ofstream report(temporary);
                                 report.exceptions(std::ios::failbit | std::ios::badbit);
-                                report << "{\"metadata\":" << metadata.dump() << ",\"entities\":" << entities.dump() << ",\"demands\":[\n";
+                                report << "{\"initial\":[";
                                 std::ifstream distribution(source / ("distribution_" + id + ".csv"));
                                 distribution.exceptions(std::ios::badbit);
                                 if (!distribution || !std::getline(distribution, line)) throw std::runtime_error("Missing saved demand distribution");
@@ -5758,50 +5744,29 @@ int main(int argc, char *argv[]) {
                                     const auto assigned_anchor = planning.get_assigned_anchor_to_demand(demand);
                                     const auto assigned_facility = planning.get_assigned_facility_to_demand(demand);
                                     const auto assigned_sign = planning.get_assigned_sign_to_demand(demand);
-                                    auto record = position(demand);
-                                    record["direct_assignments"] = {
-                                        {"anchor", assigned_anchor.first ? entity_ref("anchor", assigned_anchor.second) : json(nullptr)},
-                                        {"facility", assigned_facility.first ? entity_ref("facility", assigned_facility.second) : json(nullptr)},
-                                        {"sign", assigned_sign.first ? entity_ref("sign", assigned_sign.second) : json(nullptr)}};
                                     json selected = nullptr;
-                                    std::string fallback_reason = "no_direct_assignment";
-                                    if (assigned_anchor.first) selected = entity_ref("anchor", assigned_anchor.second);
-                                    else if (assigned_facility.first) selected = entity_ref("facility", assigned_facility.second);
+                                    if (assigned_anchor.first) selected = assigned_anchor.second;
+                                    else if (assigned_facility.first) selected = assigned_facility.second;
                                     else if (assigned_sign.first) {
-                                        if (!sign_destination(assigned_sign.second).is_null()) selected = entity_ref("sign", assigned_sign.second);
-                                        else fallback_reason = "sign_without_destination";
+                                        if (!sign_destination(assigned_sign.second).is_null()) selected = assigned_sign.second;
                                     }
-                                    record["assigned_entity"] = selected;
-                                    record["status"] = selected.is_null() ? fallback_reason : "direct_assignment";
                                     std::pair<size_t, double> cost;
-                                    record["anchor_cases"] = json::array();
                                     if (selected.is_null()) {
                                         const auto encounters = calculate_anchor_encounters(demand);
                                         const auto reachable = std::count_if(encounters.begin(), encounters.end(), [](const auto& encounter) { return encounter.reachable; });
                                         if (reachable == 0) throw std::runtime_error("No reachable anchor in restored encounters");
                                         double case_total = 0.0;
-                                        for (size_t case_index = 0; case_index < encounters.size(); ++case_index) {
-                                            const auto& encounter = encounters.at(case_index);
-                                            json anchor_case = {{"anchor_index", mode == "best" ?
-                                                static_cast<size_t>(std::find(anchors.begin(), anchors.end(), encounter.target_anchor) - anchors.begin()) : case_index},
-                                                {"target_anchor", entity_ref("anchor", encounter.target_anchor)},
-                                                {"reachable", encounter.reachable}, {"weight", encounter.reachable ? 1.0 / reachable : 0.0},
-                                                {"status", encounter.reachable ? (encounter.entity_type == -1 ? "no_recognition" : "recognized") : "unreachable"},
-                                                {"first_entity", nullptr}, {"recognition_point", nullptr}, {"recognition_distance", nullptr},
-                                                {"cost", nullptr}, {"pattern", nullptr}};
+                                        json recognized = json::array();
+                                        for (const auto& encounter : encounters) {
+                                            json first_entity = nullptr;
                                             if (encounter.reachable) {
-                                                anchor_case["cost"] = encounter.cost;
-                                                anchor_case["pattern"] = encounter.pattern;
                                                 case_total += encounter.cost;
-                                                if (encounter.entity_type != -1) {
-                                                    const std::string type = encounter.entity_type == 0 ? "anchor" : encounter.entity_type == 1 ? "facility" : "sign";
-                                                    anchor_case["first_entity"] = entity_ref(type, encounter.entity);
-                                                    anchor_case["recognition_point"] = position(encounter.recognition_vertex);
-                                                    anchor_case["recognition_distance"] = encounter.recognition_distance;
-                                                }
+                                                if (encounter.entity_type != -1) first_entity = encounter.entity;
                                             }
-                                            record["anchor_cases"].push_back(std::move(anchor_case));
+                                            recognized.push_back(std::move(first_entity));
                                         }
+                                        if (mode == "best") first_entities.push_back(recognized.front());
+                                        else first_entities.push_back(std::move(recognized));
                                         cost = {mode == "best" ? encounters.front().pattern : Net_SGFLP::COST_PATTERN_Daverage,
                                             case_total / reachable};
                                     } else {
@@ -5810,10 +5775,8 @@ int main(int argc, char *argv[]) {
                                     if (cost.first != pattern || !matches(cost.second, expected_cost)) {
                                         throw std::runtime_error("Restored demand cost differs for node " + std::to_string(demand));
                                     }
-                                    record["cost"] = cost.second;
-                                    record["pattern"] = cost.first;
-                                    if (seen.size() > 1) report << ",\n";
-                                    report << record.dump();
+                                    if (seen.size() > 1) report << ',';
+                                    report << selected.dump();
                                     total_cost += cost.second;
                                     const auto now = std::chrono::steady_clock::now();
                                     if (now - last_demand_progress >= std::chrono::seconds(5) || seen.size() == demands.size()) {
@@ -5825,8 +5788,7 @@ int main(int argc, char *argv[]) {
                                 if (!distribution.eof() || seen.size() != demands.size() || !matches(total_cost, saved.at("cost").get<double>())) {
                                     throw std::runtime_error("Demand coverage or full cost differs from checkpoint");
                                 }
-                                report << "\n],\"verification\":" << json({{"demand_count", demands.size()}, {"full_cost", total_cost},
-                                    {"saved_full_cost", saved.at("cost")}, {"coordinates_and_costs_match", true}}).dump() << "}\n";
+                                report << "],\"first\":" << first_entities.dump() << ",\"navigation\":" << destinations.dump() << "}\n";
                                 report.close();
                                 std::filesystem::rename(temporary, output / ("assignment_" + id + ".json"));
                                 previous_index = index;
